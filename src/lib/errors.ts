@@ -14,6 +14,9 @@ export class ConfigError extends AppError {}
 
 /** A review could not be produced. `kind` is shown to the requester in Slack. */
 export class ReviewError extends AppError {
+  /** When trying again can work, if the failure said so (the reset time of a usage limit). */
+  readonly retryAt: Date | undefined;
+
   constructor(
     readonly kind:
       | 'repo_not_allowed'
@@ -21,12 +24,15 @@ export class ReviewError extends AppError {
       | 'workspace'
       | 'engine_init'
       | 'engine_failed'
+      /** The Claude account ran out of usage; the same review works once the limit resets. */
+      | 'usage_limit'
       | 'timeout'
       | 'budget',
     message: string,
-    options: { cause?: unknown } = {},
+    options: { cause?: unknown; retryAt?: Date | undefined } = {},
   ) {
-    super(message, options);
+    super(message, options.cause === undefined ? {} : { cause: options.cause });
+    this.retryAt = options.retryAt;
   }
 }
 

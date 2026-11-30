@@ -57,6 +57,10 @@ export interface ReviewRecord {
     readonly findings?: { readonly posted: number; readonly total: number };
   };
   readonly error?: string;
+  /** How many runs of this review stopped at the Claude usage limit. */
+  readonly attempts?: number;
+  /** Set while the review waits for the usage limit to reset (ISO time); it is not run before this. */
+  readonly retryAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
