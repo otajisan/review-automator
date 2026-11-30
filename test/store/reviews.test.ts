@@ -110,3 +110,17 @@ describe('createFileReviewStore', () => {
     expect(newReviewId(new Date('2026-10-26T00:00:00Z'))).toMatch(/^20261026-[0-9a-f]{12}$/);
   });
 });
+
+describe('usage limit fields', () => {
+  it('keeps the retry time and run count of a review waiting for a usage limit across restarts', async () => {
+    const { dir, store } = await freshStore();
+    const rec = await store.create(input);
+
+    await store.update(rec.id, { attempts: 1, retryAt: '2026-11-27T12:41:00.000Z' });
+
+    const reopened = await createFileReviewStore(dir);
+    expect(await reopened.listInterrupted()).toMatchObject([
+      { id: rec.id, status: 'queued', attempts: 1, retryAt: '2026-11-27T12:41:00.000Z' },
+    ]);
+  });
+});

@@ -1,7 +1,7 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGh } from '../src/github/gh.js';
 import type { PrInfo } from '../src/github/pr.js';
 import { ReviewError } from '../src/lib/errors.js';
@@ -1473,5 +1473,221 @@ describe('handleMessage with a mention of the bot', () => {
     await s.service.idle();
 
     expect(s.review).not.toHaveBeenCalled();
+  });
+});
+
+describe('usage limit', () => {
+  const LIMIT_TEXT = "You've hit your session limit · resets 9:40pm (Asia/Tokyo)";
+  const NOW = new Date('2026-11-27T09:48:00Z');
+  const RESET = new Date('2026-11-27T12:40:00Z');
+  const UNTIL_RESET_MS = RESET.getTime() - NOW.getTime();
+  const MARGIN_MS = 2 * 60_000;
+  const PR_REF = { owner: 'acme', repo: 'api', number: 7 };
+
+  /** Stops at the usage limit `failures` times, then reviews normally. */
+  function limitedReview(failures: number, retryAt?: Date) {
+    let left = failures;
+    return vi.fn<ReviewFn>((_ref, _id, o) => {
+      if (left > 0) {
+        left -= 1;
+        return Promise.reject(new ReviewError('usage_limit', LIMIT_TEXT, { retryAt }));
+      }
+      return Promise.resolve<ReviewOutcome>({
+        pr: o.pr,
+        headSha: o.pr.headSha,
+        baseSha: BASE_SHA,
+        result: { complete: true, summary: 'sum', findings: [] },
+        classified: classify([]),
+        costUsd: 0.3,
+        numTurns: 3,
+        permissionDenials: [],
+      });
+    });
+  }
+
+  function freezeClock(): void {
+    vi.useFakeTimers({ now: NOW, toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('parks the review and runs it again once the limit has reset', async () => {
+    freezeClock();
+    const review = limitedReview(1, RESET);
+    const s = await setup({ review });
+
+    await s.service.handleMessage(message());
+    await s.service.idle();
+
+    const [parked] = await s.store.listForPr(PR_REF);
+    expect(parked).toMatchObject({ status: 'queued', attempts: 1 });
+    expect(Date.parse(parked?.retryAt ?? '')).toBeGreaterThanOrEqual(RESET.getTime());
+    const note = s.slack.of('postMessage').at(-1);
+    expect(note).toMatchObject({ channel: 'C0NOTIFY1', threadTs: '1001.000' });
+    expect(String(note?.['text'])).toMatch(/usage limit[\s\S]*session limit/i);
+    expect(review).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(UNTIL_RESET_MS + MARGIN_MS);
+    await s.service.idle();
+
+    expect(review).toHaveBeenCalledTimes(2);
+    expect((await s.store.get(parked?.id ?? ''))?.status).toBe('notified');
+    const topLevel = s.slack.of('postMessage').filter((m) => !m['threadTs'] && !m['blocks']);
+    expect(topLevel).toHaveLength(1);
+  });
+
+  it('holds back other reviews until the limit has reset, then retries the parked one first', async () => {
+    freezeClock();
+    const review = limitedReview(1, RESET);
+    const s = await setup({ review });
+    await s.service.handleMessage(message());
+    await s.service.idle();
+
+    await s.service.handleMessage(message({ ts: '100.2', text: 'and https://github.com/acme/api/pull/8' }));
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(review).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(UNTIL_RESET_MS + MARGIN_MS);
+    await s.service.idle();
+
+    expect(review.mock.calls.map(([ref]) => ref.number)).toEqual([7, 7, 8]);
+  });
+
+  it('waits a default time when the limit did not say when it resets', async () => {
+    freezeClock();
+    const review = limitedReview(1);
+    const s = await setup({ review });
+    await s.service.handleMessage(message());
+    await s.service.idle();
+
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(review).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    await s.service.idle();
+    expect(review).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up when the third run stops at the limit too', async () => {
+    freezeClock();
+    const review = limitedReview(3, RESET);
+    const s = await setup({ review });
+    await s.service.handleMessage(message());
+    await s.service.idle();
+
+    await vi.advanceTimersByTimeAsync(UNTIL_RESET_MS + MARGIN_MS);
+    await s.service.idle();
+    await vi.advanceTimersByTimeAsync(MARGIN_MS);
+    await s.service.idle();
+
+    expect(review).toHaveBeenCalledTimes(3);
+    const [rec] = await s.store.listForPr(PR_REF);
+    expect(rec).toMatchObject({ status: 'failed', error: LIMIT_TEXT });
+    expect(String(s.slack.of('postMessage').at(-1)?.['text'])).toMatch(/Review failed:[\s\S]*session limit/);
+  });
+
+  describe('when the limit does not say when it resets', () => {
+    const HALF_HOUR_STEP_MS = 35 * 60_000;
+
+    async function waitThrough(s: Awaited<ReturnType<typeof setup>>, steps: number): Promise<void> {
+      for (let i = 0; i < steps; i += 1) {
+        await vi.advanceTimersByTimeAsync(HALF_HOUR_STEP_MS);
+        await s.service.idle();
+      }
+    }
+
+    it('keeps trying through a limit that takes hours to reset', async () => {
+      freezeClock();
+      // As on 2026-11-27: the limit was hit at 18:48 and reset at 21:40, about six tries later.
+      const review = limitedReview(6);
+      const s = await setup({ review });
+      await s.service.handleMessage(message());
+      await s.service.idle();
+
+      await waitThrough(s, 6);
+
+      expect(review).toHaveBeenCalledTimes(7);
+      const [rec] = await s.store.listForPr(PR_REF);
+      expect(rec?.status).toBe('notified');
+    });
+
+    it('gives up once it has waited about as long as a limit can last', async () => {
+      freezeClock();
+      const review = limitedReview(100);
+      const s = await setup({ review });
+      await s.service.handleMessage(message());
+      await s.service.idle();
+
+      await waitThrough(s, 20);
+
+      expect(review).toHaveBeenCalledTimes(12);
+      const [rec] = await s.store.listForPr(PR_REF);
+      expect(rec).toMatchObject({ status: 'failed', error: LIMIT_TEXT });
+    });
+  });
+
+  it('fails at once when the limit resets too far away to wait for', async () => {
+    freezeClock();
+    const nextWeek = new Date(NOW.getTime() + 3 * 24 * 60 * 60_000);
+    const review = limitedReview(1, nextWeek);
+    const s = await setup({ review });
+
+    await s.service.handleMessage(message());
+    await s.service.idle();
+
+    const [rec] = await s.store.listForPr(PR_REF);
+    expect(rec?.status).toBe('failed');
+    expect(String(s.slack.of('postMessage').at(-1)?.['text'])).toMatch(/Review failed:/);
+  });
+
+  it('keeps waiting for the reset after a restart', async () => {
+    freezeClock();
+    const review = limitedReview(0);
+    const s = await setup({ review });
+    const rec = await s.store.create({
+      pr: { ...PR_REF, url: URL, title: 't', author: 'alice' },
+      requestedBy: 'U0REQ0001',
+      source: { channel: 'C0WATCH01', ts: '1.1' },
+      requestedHeadSha: HEAD_SHA,
+    });
+    await s.store.update(rec.id, {
+      retryAt: RESET.toISOString(),
+      attempts: 1,
+      startNotice: { channel: 'C0NOTIFY1', ts: '9.9' },
+    });
+
+    await s.service.resumeInterrupted();
+    // Nothing is queued while the review waits, so this returns without running it.
+    await s.service.idle();
+
+    expect(review).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(UNTIL_RESET_MS + MARGIN_MS);
+    await s.service.idle();
+
+    expect(review).toHaveBeenCalledTimes(1);
+    expect((await s.store.get(rec.id))?.status).toBe('notified');
+    // It already had a start message before the restart; the retry must not announce itself again.
+    expect(s.slack.of('postMessage').filter((m) => !m['threadTs'] && !m['blocks'])).toEqual([]);
+  });
+
+  it('leaves a parked review queued on shutdown instead of running it', async () => {
+    freezeClock();
+    const review = limitedReview(1, RESET);
+    const s = await setup({ review });
+    await s.service.handleMessage(message());
+    await s.service.idle();
+
+    await s.service.shutdown();
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(UNTIL_RESET_MS + MARGIN_MS);
+
+    expect(review).toHaveBeenCalledTimes(1);
+    const [rec] = await s.store.listForPr(PR_REF);
+    expect(rec?.status).toBe('queued');
   });
 });

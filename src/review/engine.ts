@@ -186,7 +186,51 @@ function countToolUses(content: unknown): number {
   ).length;
 }
 
-function resultToRun(msg: SDKResultMessage): EngineRun {
+/** What the session said about API failures before its result; the result alone only has the text. */
+interface ApiErrorSigns {
+  /** `error` of the last assistant message that had one, e.g. `rate_limit`. */
+  readonly assistantError?: string | undefined;
+  /** The rate limit event that refused the session, if one was emitted. */
+  readonly rejectedLimit?: { readonly resetsAt?: number; readonly rateLimitType?: string } | undefined;
+}
+
+const HTTP_TOO_MANY_REQUESTS = 429;
+/** `model` of an assistant message the CLI wrote itself, such as the text of an API error. */
+const SYNTHETIC_MODEL = '<synthetic>';
+
+/**
+ * A turn that ended on an API error still has subtype "success", with the error as its text and no
+ * structured output. Without this it would be reported as a missing result, hiding the real cause.
+ */
+function apiError(
+  msg: Extract<SDKResultMessage, { subtype: 'success' }>,
+  signs: ApiErrorSigns,
+  logger: Logger,
+): ReviewError {
+  const text = msg.result.trim() || 'no error text';
+  const isUsageLimit =
+    signs.assistantError === 'rate_limit' ||
+    signs.rejectedLimit !== undefined ||
+    msg.api_error_status === HTTP_TOO_MANY_REQUESTS;
+  logger.warn(
+    {
+      error: signs.assistantError,
+      status: msg.api_error_status,
+      rateLimitType: signs.rejectedLimit?.rateLimitType,
+      resetsAt: signs.rejectedLimit?.resetsAt,
+    },
+    'review session ended on an API error',
+  );
+  if (!isUsageLimit) {
+    return new ReviewError('engine_failed', `review session ended on an API error: ${text}`);
+  }
+  const resetsAt = signs.rejectedLimit?.resetsAt;
+  return new ReviewError('usage_limit', text, {
+    retryAt: resetsAt === undefined ? undefined : new Date(resetsAt * 1000),
+  });
+}
+
+function resultToRun(msg: SDKResultMessage, signs: ApiErrorSigns, logger: Logger): EngineRun {
   const denials = msg.permission_denials.map(
     (d) => `${d.tool_name} ${JSON.stringify(d.tool_input).slice(0, 200)}`,
   );
@@ -196,6 +240,7 @@ function resultToRun(msg: SDKResultMessage): EngineRun {
   if (msg.subtype !== 'success') {
     throw new ReviewError('engine_failed', `review ended with ${msg.subtype} after ${msg.num_turns} turns`);
   }
+  if (msg.is_error) throw apiError(msg, signs, logger);
   const parsed = ReviewResultSchema.safeParse(msg.structured_output);
   if (!parsed.success) {
     throw new ReviewError('engine_failed', 'review finished without a valid structured result');
@@ -240,6 +285,7 @@ export async function runEngine(
     // callback hooks (e.g. under disableAllHooks), reviews fail instead of running unguarded.
     let guardChecks = 0;
     let toolUses = 0;
+    let signs: ApiErrorSigns = {};
     const guarded: EngineInput = {
       ...input,
       onToolCheck: () => {
@@ -248,7 +294,17 @@ export async function runEngine(
       },
     };
     for await (const msg of deps.query({ prompt: input.prompt, options: buildOptions(guarded, abort) })) {
-      if (msg.type === 'assistant') toolUses += countToolUses(msg.message.content);
+      if (msg.type === 'assistant') {
+        toolUses += countToolUses(msg.message.content);
+        if (msg.error) signs = { ...signs, assistantError: msg.error };
+        // A real answer means the session got past whatever was seen before (e.g. a limit covered
+        // by extra usage); a later API error must not be blamed on it. Only the main thread counts:
+        // a reviewer subagent's answer can still arrive after the limit refused the session.
+        else if (msg.parent_tool_use_id === null && msg.message.model !== SYNTHETIC_MODEL) signs = {};
+      }
+      if (msg.type === 'rate_limit_event' && msg.rate_limit_info.status === 'rejected') {
+        signs = { ...signs, rejectedLimit: msg.rate_limit_info };
+      }
       if (msg.type === 'system' && msg.subtype === 'init') {
         if (msg.plugin_errors?.length) {
           deps.logger.warn({ plugin_errors: msg.plugin_errors }, 'plugin load errors');
@@ -268,7 +324,7 @@ export async function runEngine(
             'the tool guard did not run for this session; refusing the result (check the Agent SDK version)',
           );
         }
-        return resultToRun(msg);
+        return resultToRun(msg, signs, deps.logger);
       }
     }
   } catch (err) {

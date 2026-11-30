@@ -376,3 +376,124 @@ describe('runEngine', () => {
     ).rejects.toThrow(/without a result/);
   });
 });
+
+describe('runEngine API errors', () => {
+  const LIMIT_TEXT = "You've hit your session limit · resets 9:40pm (Asia/Tokyo)";
+  const RESETS_AT_SECONDS = 1_795_783_200;
+
+  function apiErrorResult(text: string, status: number | null): SDKMessage {
+    return {
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      api_error_status: status,
+      result: text,
+      num_turns: 1,
+      total_cost_usd: 0,
+      permission_denials: [],
+    } as unknown as SDKMessage;
+  }
+
+  function assistantError(error: string, text: string): SDKMessage {
+    return {
+      type: 'assistant',
+      error,
+      message: { content: [{ type: 'text', text }] },
+    } as unknown as SDKMessage;
+  }
+
+  /** An ordinary answer; `parent` is the Agent tool call when a subagent wrote it. */
+  function answer(parent: string | null): SDKMessage {
+    return {
+      type: 'assistant',
+      parent_tool_use_id: parent,
+      message: { model: 'claude-sonnet', content: [{ type: 'text', text: 'continuing' }] },
+    } as unknown as SDKMessage;
+  }
+
+  const rejected = {
+    type: 'rate_limit_event',
+    rate_limit_info: { status: 'rejected', resetsAt: RESETS_AT_SECONDS, rateLimitType: 'five_hour' },
+  } as unknown as SDKMessage;
+
+  function run(messages: SDKMessage[]): Promise<unknown> {
+    return runEngine({ query: fakeQuery([INIT, ...messages]), logger: silentLogger }, input, {
+      timeoutMs: 1000,
+    });
+  }
+
+  it('reports a usage limit with the time it resets instead of a missing result', async () => {
+    const failure = run([
+      rejected,
+      assistantError('rate_limit', LIMIT_TEXT),
+      apiErrorResult(LIMIT_TEXT, 429),
+    ]);
+
+    await expect(failure).rejects.toMatchObject({
+      kind: 'usage_limit',
+      message: LIMIT_TEXT,
+      retryAt: new Date(RESETS_AT_SECONDS * 1000),
+    });
+  });
+
+  it('reports a usage limit without a reset time when the session did not say when', async () => {
+    const failure = run([assistantError('rate_limit', LIMIT_TEXT), apiErrorResult(LIMIT_TEXT, 429)]);
+
+    await expect(failure).rejects.toMatchObject({ kind: 'usage_limit', retryAt: undefined });
+  });
+
+  it('treats a 429 result as a usage limit even when the assistant message carries no error', async () => {
+    const failure = run([apiErrorResult(LIMIT_TEXT, 429)]);
+
+    await expect(failure).rejects.toMatchObject({ kind: 'usage_limit' });
+  });
+
+  it('ignores a rate limit warning that did not reject the session', async () => {
+    const warning = {
+      type: 'rate_limit_event',
+      rate_limit_info: { status: 'allowed_warning', resetsAt: RESETS_AT_SECONDS },
+    } as unknown as SDKMessage;
+    const structured = { complete: true, summary: 'ok', findings: [] };
+
+    const result = await run([warning, success(structured)]);
+
+    expect(result).toMatchObject({ result: structured });
+  });
+
+  it('does not blame a limit the session got past for a later, unrelated API error', async () => {
+    const recovered = answer(null);
+
+    const failure = run([
+      rejected,
+      assistantError('rate_limit', LIMIT_TEXT),
+      recovered,
+      apiErrorResult('Overloaded', 529),
+    ]);
+
+    await expect(failure).rejects.toMatchObject({ kind: 'engine_failed' });
+    await expect(failure).rejects.toThrow(/Overloaded/);
+  });
+
+  it('still knows when the limit resets after a reviewer subagent answered in between', async () => {
+    const failure = run([
+      rejected,
+      answer('toolu_reviewer_1'),
+      assistantError('rate_limit', LIMIT_TEXT),
+      apiErrorResult(LIMIT_TEXT, 429),
+    ]);
+
+    await expect(failure).rejects.toMatchObject({
+      kind: 'usage_limit',
+      retryAt: new Date(RESETS_AT_SECONDS * 1000),
+    });
+  });
+
+  it('shows the text of any other API error, such as an expired login', async () => {
+    const text = 'Failed to authenticate: OAuth session expired and could not be refreshed';
+
+    const failure = run([assistantError('authentication_failed', text), apiErrorResult(text, 401)]);
+
+    await expect(failure).rejects.toMatchObject({ kind: 'engine_failed' });
+    await expect(failure).rejects.toThrow(/OAuth session expired/);
+  });
+});

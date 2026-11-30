@@ -117,6 +117,33 @@ const MAX_PATTERN_INPUT = 4000;
 const START_NOTICE_WAIT_MS = 15_000;
 /** How long a POST with an unknown outcome is given to show up on GitHub before a retry is allowed. */
 const POST_RECONCILE_GRACE_MS = 60_000;
+/** Runs of one review that may stop at the Claude usage limit before it is reported as failed. */
+const USAGE_LIMIT_MAX_RUNS = 3;
+/** A reset further away than this (e.g. a weekly limit) is not waited for. */
+const USAGE_LIMIT_MAX_WAIT_MS = 6 * 60 * 60_000;
+/** How long to wait when the session did not say when the limit resets. */
+const USAGE_LIMIT_FALLBACK_WAIT_MS = 30 * 60_000;
+/**
+ * Runs allowed when the reset time is unknown: enough short waits to outlast a five-hour limit.
+ * A run that stops at the limit costs nothing, so trying more often is cheap.
+ */
+const USAGE_LIMIT_MAX_RUNS_UNKNOWN_RESET = USAGE_LIMIT_MAX_WAIT_MS / USAGE_LIMIT_FALLBACK_WAIT_MS;
+/** Added to the reset time, so the retry does not race the reset itself. */
+const USAGE_LIMIT_MARGIN_MS = 60_000;
+/** A review coming back from a usage limit goes ahead of requests that arrived while it waited. */
+const RETRY_PRIORITY = 1;
+
+/** Reviews stopped by the Claude usage limit; the whole queue is paused until `until`. */
+interface UsagePause {
+  readonly until: number;
+  readonly reviewIds: readonly string[];
+  readonly timer: NodeJS.Timeout;
+}
+
+/** A time Slack shows in the reader's own time zone; the ISO text is what plain clients see. */
+function slackTime(epochMs: number): string {
+  return `<!date^${Math.floor(epochMs / 1000)}^{time}|${new Date(epochMs).toISOString()}>`;
+}
 
 /** Error text can carry git/gh output; keep it short and inert in Slack. */
 function slackError(message: string): string {
@@ -534,6 +561,53 @@ export function createService(deps: ServiceDeps): Service {
       .catch((err: unknown) => logger.warn({ reviewId, err: errorMessage(err) }, 'could not post to Slack'));
   }
 
+  let usagePause: UsagePause | undefined;
+
+  function resumeAfterUsageLimit(): void {
+    const parked = usagePause?.reviewIds ?? [];
+    usagePause = undefined;
+    if (shutdownController.signal.aborted) return;
+    logger.info({ reviews: parked.length }, 'usage limit wait is over; resuming reviews');
+    // Queued before the queue starts again, or a request that arrived meanwhile would run first.
+    for (const id of parked) void queue.add(() => processReview(id), { priority: RETRY_PRIORITY });
+    queue.start();
+  }
+
+  /** Holds every review back until `until`: one started before then would stop at the same limit. */
+  function parkUntil(reviewId: string, until: number): void {
+    const resumeAt = Math.max(until, usagePause?.until ?? 0);
+    if (usagePause) clearTimeout(usagePause.timer);
+    queue.pause();
+    usagePause = {
+      until: resumeAt,
+      reviewIds: [...(usagePause?.reviewIds ?? []), reviewId],
+      timer: setTimeout(resumeAfterUsageLimit, Math.max(0, resumeAt - Date.now())),
+    };
+  }
+
+  /**
+   * Puts a review that stopped at the usage limit back in the queue, to run once the limit resets.
+   * Returns false when waiting is pointless (it keeps stopping, or the reset is too far away), and
+   * the review is then reported as failed like any other.
+   */
+  async function waitOutUsageLimit(rec: ReviewRecord, err: ReviewError, log: Logger): Promise<boolean> {
+    const attempts = (rec.attempts ?? 0) + 1;
+    const now = Date.now();
+    const reset = err.retryAt?.getTime() ?? now + USAGE_LIMIT_FALLBACK_WAIT_MS;
+    const retryAt = Math.max(reset, now) + USAGE_LIMIT_MARGIN_MS;
+    const maxRuns = err.retryAt ? USAGE_LIMIT_MAX_RUNS : USAGE_LIMIT_MAX_RUNS_UNKNOWN_RESET;
+    if (attempts >= maxRuns || retryAt - now > USAGE_LIMIT_MAX_WAIT_MS) return false;
+    const retryAtIso = new Date(retryAt).toISOString();
+    await store.update(rec.id, { status: 'queued', attempts, retryAt: retryAtIso });
+    log.warn({ attempt: attempts, retryAt: retryAtIso, err: err.message }, 'usage limit reached; will retry');
+    parkUntil(rec.id, retryAt);
+    await threadNote(
+      rec.id,
+      `:hourglass_flowing_sand: Claude usage limit reached; will retry at ${slackTime(retryAt)}.\n${slackError(err.message)}`,
+    );
+    return true;
+  }
+
   async function processReview(reviewId: string, knownPr?: PrInfo): Promise<void> {
     const rec = await store.transition(reviewId, ['queued'], 'running');
     if (!rec) return;
@@ -554,7 +628,8 @@ export function createService(deps: ServiceDeps): Service {
         await sourceFinished(rec.source, 'skipped');
         return;
       }
-      await announceStart(reviewId);
+      // A retry after a usage limit continues in the thread of the start message it already has.
+      if (!(rec.attempts && rec.startNotice)) await announceStart(reviewId);
       const outcome = await deps.review(rec.pr, reviewId, { pr, signal: shutdownController.signal });
       const reviewed = await store.update(reviewId, {
         headSha: outcome.headSha,
@@ -611,6 +686,13 @@ export function createService(deps: ServiceDeps): Service {
         log.info({ reason: err.message }, 'not reviewing this PR after all');
         await threadNote(reviewId, `Stopped: ${escapeMrkdwn(err.message)}.`);
         await sourceFinished(rec.source, 'skipped');
+        return;
+      }
+      if (
+        err instanceof ReviewError &&
+        err.kind === 'usage_limit' &&
+        (await waitOutUsageLimit(rec, err, log))
+      ) {
         return;
       }
       const message = errorMessage(err);
@@ -988,12 +1070,24 @@ export function createService(deps: ServiceDeps): Service {
       for (const rec of await store.listPosting()) await recoverPosting(rec);
       for (const rec of await store.listInterrupted()) {
         const queued = rec.status === 'running' ? await store.update(rec.id, { status: 'queued' }) : rec;
+        const retryAt = queued.retryAt ? Date.parse(queued.retryAt) : Number.NaN;
+        if (retryAt > Date.now()) {
+          logger.info(
+            { reviewId: queued.id, pr: prSlug(queued.pr), retryAt: queued.retryAt },
+            'review still waits for the usage limit to reset',
+          );
+          parkUntil(queued.id, retryAt);
+          continue;
+        }
         logger.info({ reviewId: queued.id, pr: prSlug(queued.pr) }, 'resuming interrupted review');
         void queue.add(() => processReview(queued.id));
       }
     },
 
     async shutdown() {
+      // Reviews waiting for a usage limit stay `queued` on disk and are picked up on the next start.
+      if (usagePause) clearTimeout(usagePause.timer);
+      usagePause = undefined;
       queue.pause();
       queue.clear();
       shutdownController.abort();
